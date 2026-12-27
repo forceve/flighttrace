@@ -1,0 +1,170 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { zipSync, strToU8 } from 'fflate'
+import { readKml, writeGpx, unpack } from '../src/formats'
+import {
+  analyze,
+  between,
+  convert,
+  distance,
+  initial,
+  iso,
+  localDate,
+  parseTime,
+  US,
+  type Point,
+  type Options,
+} from '../src/track'
+import { sample } from '../src/sample'
+import { clean } from '../src/prefs'
+import { readings } from '../src/display'
+const start = parseTime('2025-01-10T08:00:00+08:00')
+function p(lon: number, t: number, lat = 0, ele: number | null = 0): Point {
+  return { lon, lat, us: start + US * t, ele }
+}
+const path = [p(0, 0, 0, 100), p(0.1, 100, 0, 200)]
+const process = (seg: Point[], o: Partial<Options> = {}) => convert([seg], { ...initial, ...o })[0]
+const folder = (str: string) => '<Folder><name>Route</name>' + str + '</Folder>'
+const kml = (str: string) =>
+  '<kml xmlns="http://www.opengis.net/kml/2.2"><Document>' + str + '</Document></kml>'
+const pm = (time: string, coord: string) =>
+  '<Placemark><TimeStamp><when>' +
+  time +
+  '</when></TimeStamp><Point><coordinates>' +
+  coord +
+  '</coordinates></Point></Placemark>'
+const a = pm('2025-01-10T08:00:00+08:00', '116,39,123.4')
+const b = pm('2025-01-10T00:02:00.123456Z', '117,40')
+test('UTC offsets and GPX structure', () => {
+  const xml = writeGpx(readKml(kml(folder(a + b))).track, 'A & B <x>')
+  assert.match(xml, /creator="FR24_to_GPX"/)
+  assert.match(xml, /<ele>123.4<\/ele><time>2025-01-10T00:00:00Z/)
+  assert.ok(xml.includes('A &amp; B &lt;x&gt;'))
+  assert.ok(xml.includes('00:02:00.123456Z'))
+  assert.equal(xml.match(/<ele>/g)?.length, 1)
+})
+test('FR24 pairing skips incomplete records, never shifts timestamps', () => {
+  const r = readKml(
+    kml(folder(a + '<Placemark><Point><coordinates>1,2</coordinates></Point></Placemark>' + b)),
+  )
+  assert.equal(r.skipped, 1)
+  assert.equal(r.track[0][1].lon, 117)
+  assert.equal(r.track[0][1].us, start + 120123456)
+})
+test('handles KML prefixes, multiple routes and CDATA', () => {
+  const r = readKml(
+    kml(
+      folder(a).replace('<name>Route</name>', '<m:name xmlns:m="x"><![CDATA[Route]]></m:name>') +
+        folder(b),
+    ),
+  )
+  assert.deepEqual(
+    r.track.map((s) => s.length),
+    [1, 1],
+  )
+})
+test('time gap 100 s with 30 s intervals, no loss of endpoints', () => {
+  const out = process(path, { seconds: 30, meters: 0 })
+  assert.deepEqual(
+    out.map((pt) => (pt.us - start) / US),
+    [0, 30, 60, 90, 100],
+  )
+  assert.ok(Math.abs(out[1].lon - 0.03) < 1e-8)
+  assert.equal(out[1].ele, 130)
+  assert.equal(writeGpx([out], 'test', true).match(/<fr24:generated>/g)?.length, 3)
+})
+test('time and distance constraints can be combined without overshooting', () => {
+  const out = process(path, { seconds: 30, meters: 900 })
+  const s = analyze([out])
+  assert.ok(s.maxGap <= 30)
+  assert.ok(s.maxD <= 900.001)
+  assert.ok(out.some((pt) => pt.us === start + 30 * US))
+})
+test('keep every original turn, including ground positions', () => {
+  const seg = [...path, p(0.1, 150, 0.02), p(0.1, 151, 0.02)]
+  const out = process(seg)
+  assert.ok(seg.every((pt) => out.includes(pt)))
+  assert.ok(analyze([out]).maxD <= 1000.01)
+  assert.deepEqual(process(seg, { mode: 'raw' }), seg)
+})
+test('global distance resampling, auto, and no duplicate terminal', () => {
+  const out = process(path, { mode: 'even', meters: 1000 })
+  assert.equal(out[0], path[0])
+  assert.equal(out.at(-1), path.at(-1))
+  assert.equal(out.length, 13)
+  assert.ok(Math.abs(distance(out[0], out[1]) - 1000) < 1e-6)
+  const seg = [p(0, 0), p(0.01, 20), p(0.1, 100)]
+  assert.equal(process(seg, { mode: 'even', meters: 0 }).length, 3)
+})
+test('stationary and single point flights work', () => {
+  for (const seg of [[path[0]], [p(0, 0), p(0, 1), p(0, 2)]])
+    assert.deepEqual(process(seg, { mode: 'even', meters: 0 }), seg)
+})
+test('guide the short arc across the antimeridian', () => {
+  const m = between(p(179, 0, 10), p(-179, 120, 10), 0.5)
+  assert.ok(Math.abs(Math.abs(m.lon) - 180) < 1e-6)
+  assert.ok(writeGpx([[m]], 'geo').includes('lon="-180"'))
+})
+test('great circle bends north and antipodes are explicit', () => {
+  assert.ok(between(p(-60, 0, 45), p(60, 120, 45), 0.5).lat > 60)
+  assert.throws(() => process([p(-90, 0), p(90, 100)]), /对跖/)
+})
+test('local date shift preserves microseconds and cross-midnight duration', () => {
+  const base = parseTime('2025-01-10T17:00:00.123456Z')
+  const seg = [
+    { ...path[0], us: base },
+    { ...path[1], us: base + DAY25() },
+  ]
+  function DAY25() {
+    return 25 * 3600 * US
+  }
+  const out = process(seg, { date: '2025-01-15', mode: 'raw' })
+  assert.equal(localDate(base), '2025-01-11')
+  assert.equal(iso(out[0].us), '2025-01-14T17:00:00.123456Z')
+  assert.equal(out[1].us - out[0].us, DAY25())
+})
+test('source anomalies and long-gap separation', () => {
+  const seg = [p(0, 0), p(10, 60), p(12, 2460)]
+  const stats = analyze([seg])
+  assert.equal(stats.gaps, 1)
+  assert.equal(stats.speeds, 1)
+  const split = convert([seg], { ...initial, split: true, mode: 'raw' })
+  assert.equal(split.length, 2)
+  assert.equal(writeGpx(split, '').match(/<trkseg>/g)?.length, 2)
+})
+test('missing folders and empty routes', () => {
+  assert.throws(() => readKml(kml('')), /Route/)
+  assert.throws(() => readKml(kml(folder(''))), /时间和坐标/)
+})
+test('reject malformed XML, DTDs, invalid coordinates and dates', () => {
+  assert.throws(() => readKml('<kml></x>'))
+  assert.throws(() => readKml('<!DOCTYPE kml><kml/>'), /DOCTYPE/)
+  assert.throws(() => readKml(kml(folder(a.replace('116,39', '116,91')))), /坐标/)
+  assert.throws(() => parseTime('2024-02-31T00:00:00Z'))
+  assert.throws(() => parseTime('invalid'))
+})
+test('reject reversed and repeated times and bad parameters', () => {
+  for (const data of [b + a, a + a]) assert.throws(() => readKml(kml(folder(data))), /倒序/)
+  assert.throws(() => process(path, { meters: -1 }))
+  assert.throws(() => process([p(0, 0), p(3, 400)], { meters: 1 }), /25 万/)
+})
+test('KMZ import and missing file', () => {
+  const z = zipSync({ 'doc.kml': strToU8(kml(folder(a + b))) })
+  assert.equal(readKml(new TextDecoder().decode(unpack(z))).track[0].length, 2)
+  assert.throws(() => unpack(zipSync({ 'readme.txt': strToU8('x') })))
+})
+test('missing altitude stays missing and timestamp without zone warns', () => {
+  const seg = readKml(kml(folder(a + b.replace('456Z', '456'))))
+  assert.ok(seg.assumedUTC)
+  assert.equal(process(seg.track[0])[1].ele, null)
+})
+test('preset storage never carries over a departure date', () => {
+  assert.equal(clean({ ...initial, date: '2025-01-01' }).date, '')
+})
+test('demo can export and chart values are finite', () => {
+  const s = sample()
+  assert.equal(analyze(s.track).speeds, 0)
+  const out = convert(s.track, initial)
+  assert.ok(analyze(out).maxD <= 1000.01)
+  assert.ok(readings(s.track).every((r) => Number.isFinite(r.speed)))
+})

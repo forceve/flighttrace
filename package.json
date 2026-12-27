@@ -1,0 +1,31 @@
+{
+  "name": "flighttrace",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "test": "tsx --test test/*.test.ts",
+    "check": "vue-tsc --noEmit",
+    "build": "npm run check && vite build --configLoader runner && node offline.mjs",
+    "standalone": "npm run build && node tools/standalone.mjs",
+    "format": "prettier --write src/ test/ tools/ index.html vite.config.ts offline.mjs",
+    "preview": "vite preview",
+    "deploy": "npm run test && npm run build && npx wrangler deploy"
+  },
+  "dependencies": {
+    "fflate": "^0.8.2",
+    "lucide-vue-next": "^0.540.0",
+    "saxes": "^6.0.0",
+    "vue": "^3.5.20"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@vitejs/plugin-vue": "^6.0.1",
+    "prettier": "^3.10.3",
+    "tsx": "^4.20.0",
+    "typescript": "~5.9.2",
+    "vite": "^7.2.0",
+    "vue-tsc": "^3.0.5"
+  }
+}

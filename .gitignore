@@ -1,0 +1,17 @@
+node_modules/
+dist/
+standalone.html
+.wrangler/
+*.local
+*.kml
+*.kmz
+*.gpx
+.DS_Store
+.env
+.env.*
+.dev.vars*
+*.pem
+*.key
+*.log
+*.zip
+.idea/
