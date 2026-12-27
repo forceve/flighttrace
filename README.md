@@ -1,5 +1,7 @@
 # Flighttrace
 
+[打开 Flighttrace ↗](https://flighttrace.pages.dev/)
+
 Convert Flightradar24 KML and KMZ files to GPX in your browser. Preview the route, inspect altitude and ground speed, and fill gaps without uploading your flights.
 
 把飞过的航线放进足迹地图。Flighttrace 在浏览器里读取 Flightradar24 导出的 KML 或 KMZ，生成 GPX 1.1。地图、曲线和转换都在本机运行，首次加载后可离线使用。
@@ -29,7 +31,7 @@ Convert Flightradar24 KML and KMZ files to GPX in your browser. Preview the rout
 
 ## 本地开发
 
-在此目录中运行，建议 Node.js 22.12 或更高的 22.x 版本。
+在仓库根目录运行。建议使用与 Cloudflare Pages 一致的 Node.js 版本，见 `.node-version`。
 
 ```sh
 npm ci
@@ -48,16 +50,17 @@ npm run preview
 - `src/track.ts` 提供几何、采样和时间处理。格式读写在 `src/formats.ts`。浏览器后台任务在 `src/worker.ts`。地图与曲线分别由 MapView 和 Profile 渲染。
 - 单元测试位于 `test/conversion.test.ts`。更改导出策略后，另用真实文件检查目标 App 能否正常导入。
 
-## Cloudflare
+## Cloudflare Pages 自动部署
 
-选择一种方式部署即可。
+[flighttrace.pages.dev](https://flighttrace.pages.dev/) 通过 Cloudflare Pages 的 GitHub 集成发布。推送到 `forceve/flighttrace` 的 `main` 分支后，Pages 会在仓库根目录安装依赖，执行 `npm test && npm run build`，成功后发布 `dist/`。其他分支不生成预览部署。
 
-1. 使用 **Workers Static Assets** 时，在仓库根目录使用已认证的 Wrangler 执行 `npm run deploy`。该命令运行测试、构建并发布。项目名由 `wrangler.jsonc` 指定，可在首次发布前修改。使用 Git 集成时，根目录选仓库根目录，构建命令为 `npm run build`，部署命令为 `npx wrangler deploy`。
-2. 使用 **Pages 直接上传** 时，执行 `npm run build` 并上传 `dist/` 文件夹，或把该文件夹里的内容打包为 ZIP，确保 `index.html` 在压缩包根目录。
+在 Cloudflare 控制台的「Workers 和 Pages → flighttrace → 部署」查看构建日志和对应的提交。测试或构建失败时，线上保留上次成功发布的版本。日常更新只需推送代码，无需本机登录 Wrangler 或在 GitHub 保存 Cloudflare 令牌。
+
+如需另外部署独立的 Workers Static Assets 站点，可修改 `wrangler.workers.jsonc` 中的项目名，登录 Wrangler 后运行 `npm run deploy`。该命令只更新独立的 Worker。
 
 无需转换服务、数据库、地图令牌或账号系统。首次通过 HTTPS 加载并显示「离线就绪」后，可以断网重新打开同一网址。缓存限于应用静态文件，不缓存用户的航班文件。浏览器清除站点数据或回收缓存后需要联网重新载入。更新发布后，关闭所有旧标签页再打开即可切换新版。
 
-[Workers 静态站点](https://developers.cloudflare.com/workers/static-assets/get-started/) · [Pages 直接上传](https://developers.cloudflare.com/pages/get-started/direct-upload/) · [浏览器离线缓存](https://developer.mozilla.org/en-US/docs/Web/API/Service_Worker_API/Using_Service_Workers)
+[Pages 的 GitHub 集成](https://developers.cloudflare.com/pages/configuration/git-integration/github-integration/) · [Workers 静态站点](https://developers.cloudflare.com/workers/static-assets/get-started/) · [浏览器离线缓存](https://developer.mozilla.org/en-US/docs/Web/API/Service_Worker_API/Using_Service_Workers)
 
 ## 项目来源与底图
 

@@ -11,7 +11,7 @@
     "standalone": "npm run build && node tools/standalone.mjs",
     "format": "prettier --write src/ test/ tools/ index.html vite.config.ts offline.mjs",
     "preview": "vite preview",
-    "deploy": "npm run test && npm run build && npx wrangler deploy"
+    "deploy": "npm run test && npm run build && npx wrangler deploy --config wrangler.workers.jsonc"
   },
   "dependencies": {
     "fflate": "^0.8.2",
