@@ -19,7 +19,7 @@ import {
 import { sample } from '../src/sample'
 import { clean } from '../src/prefs'
 import { readings } from '../src/display'
-import { project, nearest } from '../src/markers'
+import { project, nearest, dotDiameter, fitsLayer } from '../src/markers'
 import { xy, yAt } from '../src/atlas'
 const start = parseTime('2025-01-10T08:00:00+08:00')
 function p(lon: number, t: number, lat = 0, ele: number | null = 0): Point {
@@ -204,6 +204,25 @@ test('all SQ833 symbols are drawn at their recorded or interpolated coordinates'
     assert.equal(nearest([raw, added], v, x, y, 1)?.index, added.indices[801])
     assert.equal(nearest([raw], v, x, y, 0.00001), undefined)
   }
+})
+test('map dots scale with the projection across subpixel and extreme zoom levels', () => {
+  for (const lat of [-70, 0, 31, 80]) {
+    const y = yAt(lat)
+    const d = dotDiameter(y, 300, 10)
+    assert.ok(d > 0 && d < 1)
+    assert.equal(dotDiameter(y, 300, 20), d * 2)
+    assert.equal(dotDiameter(y, 150, 10), d / 2)
+    assert.ok(Math.abs(dotDiameter(y, 300, 1600000) / d - 160000) < 1e-8)
+    const delta = 150 / 111195
+    assert.ok(Math.abs((yAt(lat - delta) - yAt(lat + delta)) * 10 - d) < 1e-8)
+  }
+})
+test('cache reuse requires complete circles, even near the date line', () => {
+  const layer = project([[p(-179.999, 0)]], false)
+  const v = { x: 180, y: 0, w: 80, h: 80, s: 20000 }
+  assert.ok(fitsLayer(layer, v, 100))
+  assert.ok(!fitsLayer(layer, v, 300))
+  assert.ok(!fitsLayer(layer, { ...v, x: 0 }, 1))
 })
 test('a quarter million overlapping points including both ends are retained', () => {
   const point = p(1, 0)

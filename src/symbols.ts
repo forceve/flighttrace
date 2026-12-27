@@ -1,45 +1,54 @@
-import { wrap, type View } from './atlas'
-import type { Layer } from './markers'
+import { wrap, yAt, type View } from './atlas'
+import { unitsPerMeter, dotDiameter, type Layer } from './markers'
 import { context } from './display'
 
-type Palette = { ink: string; paper: string; red: string }
+type Palette = { ink: string; red: string; meters: number; opacity: number }
 type Painter = { paint: (layers: Layer[], v: View, colors: Palette) => void; dispose: () => void }
 
-// One vertex per marker. Split degrees into high and low parts to avoid jitter
-// when the camera is many orders of magnitude closer than a whole-world view.
+// Use single vertices at overview scale. At close zoom quads avoid hardware
+// point size limits and keep discs whose centres move outside the viewport.
+// Split map coordinates to retain precision at metre-level zoom.
 const vertex = `#version 300 es
 in vec4 position;
-in float spacing;
+in float unit;
 uniform vec4 center;
-uniform vec2 size;
-uniform float scale, dpr, added;
-out float radius, border, diameter;
+uniform vec2 size, pixels;
+uniform float scale, dpr, meters;
+uniform bool sprites;
+flat out vec2 dotCenter;
+flat out float radius;
+const vec2 corners[4]=vec2[4](vec2(-1,-1),vec2(1,-1),vec2(-1,1),vec2(1,1));
 void main(){
   vec2 delta=position.xy-center.xy;
   float shift=360.0*floor(0.5-delta.x/360.0);
   delta.x=position.x-(center.x-shift);
   delta+=position.zw-center.zw;
-  float t=smoothstep(1.0,12.0,spacing*scale);
-  radius=mix(mix(1.35,2.65,added),mix(3.15,4.1,added),t);
-  border=1.22*t;
-  diameter=ceil(2.0*(radius+border)*dpr+1.0);
-  gl_PointSize=diameter;
-  gl_Position=vec4(delta*scale*vec2(2.0,-2.0)/size,0.0,1.0);
+  radius=0.5*unit*meters*scale*dpr;
+  vec2 origin=delta*scale*vec2(2.0,-2.0)/size;
+  dotCenter=(origin+1.0)*0.5*pixels;
+  gl_PointSize=ceil(radius*2.0+2.0);
+  if(!sprites) origin+=corners[gl_VertexID]*(radius+1.0)*2.0/pixels;
+  gl_Position=vec4(origin,0.0,1.0);
 }`
 const fragment = `#version 300 es
 precision highp float;
-in float radius, border, diameter;
-uniform vec3 ink, paper;
-uniform float dpr, added;
+flat in vec2 dotCenter;
+flat in float radius;
+uniform vec3 ink;
+uniform float opacity;
 out vec4 color;
 void main(){
-  vec2 p=abs(gl_PointCoord-0.5)*diameter/dpr;
-  float d=mix(length(p),p.x+p.y,added);
-  float aa=mix(0.55,0.74,added)/dpr;
-  float alpha=1.0-smoothstep(radius+border-aa,radius+border+aa,d);
-  // Suppress outlines where they would paint over adjacent markers.
-  float edge=smoothstep(radius-aa,radius+aa,d)*smoothstep(0.0,0.9,border);
-  color=vec4(mix(ink,paper,edge)*alpha,alpha);
+  vec2 offset=gl_FragCoord.xy-dotCenter;
+  float coverage=1.0-smoothstep(radius-0.55,radius+0.55,length(offset));
+  // For subpixel dots distribute ink to neighbouring pixels and fade with
+  // diameter. Never snap distinct observations onto a shared centre.
+  if(radius<0.5){
+    vec2 t=max(vec2(0),1.0-abs(offset));
+    float weight=t.x*t.y*sqrt(2.0*radius);
+    coverage=mix(weight,coverage,smoothstep(0.3,0.5,radius));
+  }
+  float a=opacity*coverage;
+  color=vec4(ink*a,a);
 }`
 function split(a: number, b: number) {
   const x = Math.fround(a),
@@ -72,15 +81,17 @@ function gpu(gl: WebGL2RenderingContext): Painter {
   gl.enable(gl.BLEND)
   gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
   const uniforms = Object.fromEntries(
-    ['center', 'size', 'scale', 'dpr', 'paper', 'ink', 'added'].map((name) => [
+    ['center', 'size', 'pixels', 'scale', 'dpr', 'meters', 'ink', 'opacity', 'sprites'].map((name) => [
       name,
       gl.getUniformLocation(program, name),
     ]),
   )
   const pos = gl.getAttribLocation(program, 'position'),
-    gap = gl.getAttribLocation(program, 'spacing')
+    unit = gl.getAttribLocation(program, 'unit')
   gl.enableVertexAttribArray(pos)
-  gl.enableVertexAttribArray(gap)
+  gl.enableVertexAttribArray(unit)
+  const spriteLimit = Math.min(48, gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE)[1])
+  const pole = yAt(90)
   const buffers = new Map<boolean, { source: Layer; buffer: WebGLBuffer }>()
   function upload(layer: Layer) {
     const current = buffers.get(layer.added)
@@ -96,13 +107,13 @@ function gpu(gl: WebGL2RenderingContext): Painter {
         data[k++] = Math.fround(y)
         data[k++] = x - Math.fround(x)
         data[k++] = y - Math.fround(y)
-        data[k++] = Math.min(360, layer.gap[i])
+        data[k++] = unitsPerMeter(y)
       }
       gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW)
       buffers.set(layer.added, { source: layer, buffer })
     }
     gl.vertexAttribPointer(pos, 4, gl.FLOAT, false, 20, 0)
-    gl.vertexAttribPointer(gap, 1, gl.FLOAT, false, 20, 16)
+    gl.vertexAttribPointer(unit, 1, gl.FLOAT, false, 20, 16)
   }
   return {
     paint(layers, v, colors) {
@@ -117,15 +128,22 @@ function gpu(gl: WebGL2RenderingContext): Painter {
       gl.clear(gl.COLOR_BUFFER_BIT)
       gl.uniform4fv(uniforms.center, split(wrap(v.x, 0), v.y))
       gl.uniform2f(uniforms.size, v.w, v.h)
+      gl.uniform2f(uniforms.pixels, w, h)
       gl.uniform1f(uniforms.scale, v.s)
       gl.uniform1f(uniforms.dpr, dpr)
-      gl.uniform3fv(uniforms.paper, rgb(colors.paper))
+      gl.uniform1f(uniforms.meters, colors.meters)
+      gl.uniform1f(uniforms.opacity, colors.opacity)
+      // The choice of primitive only changes cost, never the rendered radius.
+      const sprites = Math.ceil(dotDiameter(pole, colors.meters, v.s) * dpr + 2) <= spriteLimit
+      gl.uniform1i(uniforms.sprites, Number(sprites))
+      gl.vertexAttribDivisor(pos, sprites ? 0 : 1)
+      gl.vertexAttribDivisor(unit, sprites ? 0 : 1)
       for (const layer of layers) {
         if (!layer.indices.length) continue
         upload(layer)
         gl.uniform3fv(uniforms.ink, rgb(layer.added ? colors.red : colors.ink))
-        gl.uniform1f(uniforms.added, Number(layer.added))
-        gl.drawArrays(gl.POINTS, 0, layer.indices.length)
+        if (sprites) gl.drawArrays(gl.POINTS, 0, layer.indices.length)
+        else gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, layer.indices.length)
       }
     },
     dispose() {
@@ -137,41 +155,30 @@ function gpu(gl: WebGL2RenderingContext): Painter {
 }
 
 // Canvas fallback for devices without WebGL or while the GPU context is lost.
-// Use bounded batches so dense paths do not cause unbounded tessellation.
+// Apply alpha once per dot, so coincident measurements naturally darken.
 function canvasPaint(canvas: HTMLCanvasElement, layers: Layer[], v: View, colors: Palette) {
   const ctx = context(canvas, v.w, v.h)
-  ctx.lineJoin = 'round'
-  for (const layer of layers) {
-    const { indices, x, y, gap, added } = layer
-    for (const outline of [true, false]) {
-      ctx.fillStyle = outline ? colors.paper : added ? colors.red : colors.ink
-      ctx.beginPath()
-      let count = 0
-      for (const i of indices) {
-        const a = (wrap(x[i], v.x) - v.x) * v.s + v.w / 2,
-          b = (y[i] - v.y) * v.s + v.h / 2
-        if (a < -6 || a > v.w + 6 || b < -6 || b > v.h + 6) continue
-        const q = Math.max(0, Math.min(1, (gap[i] * v.s - 1) / 11))
-        const t = q * q * (3 - 2 * q)
-        const r = (added ? 2.65 + 1.45 * t : 1.35 + 1.8 * t) + (outline ? 1.22 * t : 0)
-        if (added) {
-          ctx.moveTo(a, b - r)
-          ctx.lineTo(a + r, b)
-          ctx.lineTo(a, b + r)
-          ctx.lineTo(a - r, b)
-          ctx.closePath()
-        } else {
-          ctx.moveTo(a + r, b)
-          ctx.arc(a, b, r, 0, 2 * Math.PI)
-        }
-        if (++count % 256 === 0) {
-          ctx.fill()
-          ctx.beginPath()
-        }
+  const pixel = 1 / ctx.getTransform().a
+  for (const { indices, x, y, added } of layers) {
+    ctx.fillStyle = added ? colors.red : colors.ink
+    for (const i of indices) {
+      const a = (wrap(x[i], v.x) - v.x) * v.s + v.w / 2,
+        b = (y[i] - v.y) * v.s + v.h / 2
+      const diameter = dotDiameter(y[i], colors.meters, v.s)
+      const margin = diameter / 2 + pixel
+      if (a < -margin || a > v.w + margin || b < -margin || b > v.h + margin) continue
+      if (diameter < pixel) {
+        ctx.globalAlpha = colors.opacity * Math.sqrt(diameter / pixel)
+        ctx.fillRect(a - pixel / 2, b - pixel / 2, pixel, pixel)
+      } else {
+        ctx.globalAlpha = colors.opacity
+        ctx.beginPath()
+        ctx.arc(a, b, diameter / 2, 0, 2 * Math.PI)
+        ctx.fill()
       }
-      ctx.fill()
     }
   }
+  ctx.globalAlpha = 1
 }
 
 export function symbols(host: HTMLElement, refresh: () => void): Painter {

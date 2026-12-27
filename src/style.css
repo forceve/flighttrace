@@ -257,6 +257,7 @@ canvas {
   pointer-events: none;
 }
 .map-controls,
+.dot-settings,
 .point-info,
 .legend,
 .map-warning {
@@ -280,6 +281,52 @@ canvas {
 }
 .map-controls button + button {
   border-top: 1px solid var(--border);
+}
+.style-toggle[aria-expanded='true'] {
+  background: var(--soft);
+}
+.dot-settings {
+  position: absolute;
+  bottom: 40px;
+  right: 66px;
+  width: min(222px, calc(100% - 80px));
+  padding: 13px 15px;
+  display: grid;
+  gap: 10px;
+  font-size: 12px;
+}
+.dot-settings div,
+.dot-settings span,
+.dot-settings label:last-child {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.dot-settings button,
+.dot-settings output {
+  color: var(--muted);
+}
+.dot-settings button:hover {
+  color: var(--fg);
+  text-decoration: underline;
+}
+.dot-settings input {
+  accent-color: var(--fg);
+  padding: 0;
+  margin: 0;
+  cursor: pointer;
+  height: 16px;
+  width: 16px;
+}
+.dot-settings input[type='range'] {
+  display: block;
+  width: 100%;
+  margin-top: 4px;
+}
+.dot-settings label:last-child {
+  justify-content: flex-start;
+  gap: 7px;
+  cursor: pointer;
 }
 .legend,
 .map-warning {
@@ -331,8 +378,7 @@ canvas {
   background: transparent;
   border: 1px solid;
 }
-.dot,
-.diamond {
+.dot {
   display: inline-block;
   width: 8px;
   height: 8px;
@@ -340,10 +386,8 @@ canvas {
   background: var(--fg);
   flex: none;
 }
-.diamond {
+.added-dot {
   background: var(--added);
-  border-radius: 0;
-  transform: rotate(45deg) scale(0.9);
 }
 .point-info {
   display: grid;
@@ -986,6 +1030,10 @@ dialog label {
   }
   .map-controls {
     right: 10px;
+    bottom: 29px;
+  }
+  .dot-settings {
+    right: 53px;
     bottom: 29px;
   }
   .map-controls button {

@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, onMounted, onBeforeUnmount, ref, watch, shallowRef } from 'vue'
-import { Plus, Minus, Scan, ScanSearch } from 'lucide-vue-next'
+import { Plus, Minus, Scan, ScanSearch, SlidersHorizontal } from 'lucide-vue-next'
 import { airport, basemap, getAtlas, latAt, wrap, yAt, xy, type Atlas, type View } from './atlas'
 import { RAD, clock, type Point, type Track } from './track'
 import { context, endpoints, fmt, type Reading } from './display'
-import { project, nearest, type Layer, type Marker } from './markers'
+import { project, nearest, dotDiameter, fitsLayer, type Layer, type Marker } from './markers'
 import { symbols } from './symbols'
+import { read, store } from './prefs'
 const props = defineProps<{
   original: Track
   output: Layer
@@ -34,6 +35,27 @@ const world = shallowRef<Atlas>(),
 const addedLabel = computed(() => (props.even ? '插值点' : '补点'))
 const addedColor = computed(() => (props.dark ? '#ff6866' : '#df262d'))
 const detail = shallowRef<Marker>()
+const settingsOpen = ref(false)
+const sizes = [1, 2, 5, 10, 15, 20, 30, 50, 75, 100, 150, 200, 250, 300, 400, 500, 750, 1000, 1500, 2000]
+const defaults = { meters: 300, opacity: 80, connect: false }
+const stored = read('dots', defaults)
+const sizeIndex = ref(sizes.indexOf(sizes.includes(stored.meters) ? stored.meters : defaults.meters))
+const meters = computed(() => sizes[sizeIndex.value])
+const opacity = ref(
+  Number.isInteger(stored.opacity) && stored.opacity >= 5 && stored.opacity <= 100
+    ? stored.opacity
+    : defaults.opacity,
+)
+const connect = ref(stored.connect === true)
+function resetStyle() {
+  sizeIndex.value = sizes.indexOf(defaults.meters)
+  opacity.value = defaults.opacity
+  connect.value = defaults.connect
+}
+function closeOutside(e: Event) {
+  if (settingsOpen.value && !(e.target as Element).closest('.dot-settings, .style-toggle'))
+    settingsOpen.value = false
+}
 watch(
   () => props.cursor,
   (r) => {
@@ -176,6 +198,8 @@ const palette = computed(() => ({
   ink: props.dark ? '#f7f8f9' : '#101315',
   paper: props.dark ? '#141618' : '#ffffff',
   red: addedColor.value,
+  meters: meters.value,
+  opacity: opacity.value / 100,
 }))
 function paintBase(v: View, padX: number, padY: number) {
   const { s, w, h } = v
@@ -185,7 +209,7 @@ function paintBase(v: View, padX: number, padY: number) {
     return [x - 38, y - 47, x + 38, y + 47]
   })
   blocked.push(
-    [w - padX - 65, h - padY - 203, w - padX, h - padY],
+    [w - padX - 65, h - padY - 235, w - padX, h - padY],
     [padX, h - padY - 50, padX + 110, h - padY],
     [w - padX - 120, h - padY - 36, w - padX, h - padY],
   )
@@ -210,9 +234,11 @@ function paintBase(v: View, padX: number, padY: number) {
 }
 function paintTrace(v: View) {
   const { s, w, h } = v
-  const { ink, paper } = palette.value
+  const { ink, meters } = palette.value
   const ctx = context(pathCanvas.value!, w, h)
-  let complete = true
+  let complete = fitsLayer(original.value, v, meters) && fitsLayer(props.output, v, meters)
+  if (!connect.value) return complete
+  ctx.globalAlpha = 0.45
   ctx.lineCap = 'round'
   ctx.lineJoin = 'round'
   function path(layer: Layer) {
@@ -248,17 +274,14 @@ function paintTrace(v: View) {
   if (props.even && showOriginal.value) {
     path(original.value)
     ctx.strokeStyle = props.dark ? '#b1bac1' : '#737e88'
-    ctx.lineWidth = 1.5
+    ctx.lineWidth = 1
     ctx.setLineDash([5, 5])
     ctx.stroke()
     ctx.setLineDash([])
   }
   path(props.output)
-  ctx.strokeStyle = paper
-  ctx.lineWidth = 6.4
-  ctx.stroke()
   ctx.strokeStyle = ink
-  ctx.lineWidth = 1.6
+  ctx.lineWidth = 0.85
   ctx.stroke()
   return complete
 }
@@ -305,17 +328,20 @@ function inspectAdded() {
     ...v,
     x: props.output.x[i],
     y: props.output.y[i],
-    s: Math.min(maxScale, Math.max(v.s, 24 / props.output.gap[i])),
+    s: Math.min(
+      maxScale,
+      Math.max(v.s, 24 / Math.max(props.output.gap[i], dotDiameter(props.output.y[i], meters.value, 1))),
+    ),
   }
 }
-function zoom(ratio: number, px = view.value.w / 2, py = view.value.h / 2) {
+function zoom(ratio: number, px = view.value.w / 2, py = view.value.h / 2, dx = 0, dy = 0) {
   const v = view.value,
     scale = Math.min(maxScale, Math.max(v.w / 415, v.s * ratio))
   view.value = {
     ...v,
     s: scale,
-    x: v.x + (px - v.w / 2) * (1 / v.s - 1 / scale),
-    y: Math.max(-105, Math.min(105, v.y + (py - v.h / 2) * (1 / v.s - 1 / scale))),
+    x: v.x + (px - v.w / 2) * (1 / v.s - 1 / scale) - dx / v.s,
+    y: Math.max(-105, Math.min(105, v.y + (py - v.h / 2) * (1 / v.s - 1 / scale) - dy / v.s)),
   }
 }
 function wheel(e: WheelEvent) {
@@ -324,7 +350,15 @@ function wheel(e: WheelEvent) {
 const active = new Map<number, number[]>()
 let moved = false
 function hit(e: PointerEvent) {
-  return nearest(layers.value, view.value, e.offsetX, e.offsetY, e.pointerType === 'touch' ? 16 : 8)
+  const v = view.value
+  const radius = dotDiameter(v.y + (e.offsetY - v.h / 2) / v.s, meters.value, v.s) / 2
+  return nearest(
+    layers.value,
+    v,
+    e.offsetX,
+    e.offsetY,
+    Math.max(radius, e.pointerType === 'touch' ? 16 : 8),
+  )
 }
 const detailTime = computed(() => {
   const p = detail.value
@@ -356,11 +390,14 @@ function move(e: PointerEvent) {
   if (active.size === 2) {
     const other = [...active.entries()].find(([key]) => key !== e.pointerId)![1]
     const d = Math.hypot(other[0] - x, other[1] - y)
+    // Preserve the map position under the midpoint as both fingers move.
     if (d > 1)
       zoom(
         Math.hypot(other[0] - e.clientX, other[1] - e.clientY) / d,
-        e.offsetX - dx / 2,
-        e.offsetY - dy / 2,
+        e.offsetX + (other[0] - e.clientX) / 2,
+        e.offsetY + (other[1] - e.clientY) / 2,
+        dx / 2,
+        dy / 2,
       )
   } else {
     const v = view.value
@@ -381,6 +418,8 @@ function up(e: PointerEvent) {
 }
 let observer: ResizeObserver
 onMounted(() => {
+  document.addEventListener('pointerdown', closeOutside)
+  document.addEventListener('focusin', closeOutside)
   points = symbols(symbolsHost.value!, () => queue())
   observer = new ResizeObserver(() => {
     if (host.value?.clientWidth === view.value.w && host.value.clientHeight === view.value.h) return
@@ -397,6 +436,8 @@ onMounted(() => {
   fit()
 })
 onBeforeUnmount(() => {
+  document.removeEventListener('pointerdown', closeOutside)
+  document.removeEventListener('focusin', closeOutside)
   observer.disconnect()
   points?.dispose()
   clearTimeout(settle)
@@ -414,14 +455,26 @@ watch([() => props.dark, world, () => props.output], () => {
   detail.value = undefined
   queue()
 })
+watch([meters, opacity, connect], ([meters, opacity, connect], [oldMeters, , oldConnect]) => {
+  store('dots', { meters, opacity, connect })
+  symbolsDirty = true
+  // Re-evaluate the cache margin after a size change. Opacity only touches the dots.
+  queue(meters !== oldMeters || connect !== oldConnect)
+})
 watch([showOriginal, showAdded], ([visible], [previous]) => {
   detail.value = undefined
   symbolsDirty = true
-  queue(props.even && visible !== previous)
+  queue(connect.value && props.even && visible !== previous)
 })
 </script>
 <template>
-  <section class="map" ref="host" aria-label="航线地图" :style="{ '--added': addedColor }">
+  <section
+    class="map"
+    ref="host"
+    @keydown.esc="settingsOpen = false"
+    aria-label="航线地图"
+    :style="{ '--added': addedColor }"
+  >
     <div class="scene" ref="scene">
       <canvas ref="base"></canvas>
       <div class="traces" ref="traces">
@@ -476,7 +529,7 @@ watch([showOriginal, showAdded], ([visible], [previous]) => {
         :title="'显示或隐藏' + addedLabel"
         @click="showAdded = !showAdded"
       >
-        <i class="diamond"></i>
+        <i class="dot added-dot"></i>
         {{ addedLabel }}
         <b>{{ fmt(addedCount) }}</b>
       </button>
@@ -494,10 +547,13 @@ watch([showOriginal, showAdded], ([visible], [previous]) => {
       v-if="detail"
       class="point-info"
       :class="{ below: detail.y < 135 }"
-      :style="{ left: Math.max(78, Math.min(detail.x, view.w - 78)) + 'px', top: detail.y + 'px' }"
+      :style="{
+        left: Math.max(78, Math.min(detail.x, view.w - 78)) + 'px',
+        top: Math.max(8, Math.min(detail.y, view.h - 8)) + 'px',
+      }"
     >
       <strong>
-        <i :class="detail.added ? 'diamond' : 'dot'"></i>
+        <i :class="detail.added ? 'dot added-dot' : 'dot'"></i>
         {{ detail.added ? addedLabel + ' · 估算' : '原始点' }}
       </strong>
       <span>
@@ -518,6 +574,55 @@ watch([showOriginal, showAdded], ([visible], [previous]) => {
       >
         <ScanSearch />
       </button>
+      <button
+        aria-label="航点样式"
+        title="航点样式"
+        class="style-toggle"
+        :aria-expanded="settingsOpen"
+        aria-controls="dot-settings"
+        @click="settingsOpen = !settingsOpen"
+      >
+        <SlidersHorizontal />
+      </button>
+    </div>
+    <div v-show="settingsOpen" class="dot-settings" id="dot-settings" role="group" aria-label="航点样式">
+      <div>
+        <strong>航点样式</strong>
+        <button @click="resetStyle">恢复默认</button>
+      </div>
+      <label>
+        <span>
+          点径
+          <output>约 {{ fmt(meters) }} m</output>
+        </span>
+        <input
+          v-model.number="sizeIndex"
+          type="range"
+          min="0"
+          :max="sizes.length - 1"
+          aria-label="点径"
+          :aria-valuetext="meters + ' 米'"
+        />
+      </label>
+      <label>
+        <span>
+          不透明度
+          <output>{{ opacity }}%</output>
+        </span>
+        <input
+          v-model.number="opacity"
+          type="range"
+          min="5"
+          max="100"
+          step="5"
+          aria-label="不透明度"
+          :aria-valuetext="opacity + '%'"
+        />
+      </label>
+      <label>
+        <input v-model="connect" type="checkbox" />
+        连接航点
+      </label>
     </div>
     <div class="ruler" :style="{ width: ruler.w + 'px' }">{{ ruler.text }}</div>
     <span class="attribution">Natural Earth</span>

@@ -1,6 +1,35 @@
 import { wrap, yAt, type View } from './atlas'
 import type { Track } from './track'
 
+// A diameter is fixed in map space. Match the local north/south scale of
+// yAt(lat), whose derivative in degrees is -sec(0.8 * lat).
+export function unitsPerMeter(y: number) {
+  return Math.cosh((0.8 * Math.PI * y) / 180) / 111195
+}
+
+export function dotDiameter(y: number, meters: number, scale: number) {
+  return meters * unitsPerMeter(y) * scale
+}
+
+// Match the cache to the full discs, including those centred off screen.
+export function fitsLayer(layer: Layer, v: View, meters: number) {
+  const { bounds } = layer
+  for (let b = 0; b < bounds.length; b += 4) {
+    const left = wrap(bounds[b], v.x),
+      right = wrap(bounds[b + 2], v.x)
+    const top = bounds[b + 1],
+      bottom = bounds[b + 3]
+    const margin = dotDiameter(Math.max(Math.abs(top), Math.abs(bottom)), meters, v.s) / 2 + 2
+    if (
+      left > right ||
+      Math.max(Math.abs(left - v.x), Math.abs(right - v.x)) * v.s + margin > v.w / 2 ||
+      Math.max(Math.abs(top - v.y), Math.abs(bottom - v.y)) * v.s + margin > v.h / 2
+    )
+      return false
+  }
+  return true
+}
+
 // Coordinates stay in double precision for picking, including at metre-level zoom.
 // A layer holds the complete path. Its index lists exactly the symbols to draw:
 // all original observations, or only the new points in the converted track.
