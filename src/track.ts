@@ -208,5 +208,18 @@ export function convert(track: Track, o: Options) {
 export function preview(track: Track, capacity = 32000) {
   const stride = Math.ceil(track.reduce((n, s) => n + s.length, 0) / capacity)
   if (stride <= 1) return track
-  return track.map((s) => s.filter((_, i) => i % stride === 0 || i === s.length - 1))
+  return track.map((s) => {
+    if (s.length <= 2) return s
+    const points = [s[0]]
+    // A fixed stride can skip every interpolated point in an alternating sequence.
+    // Keep one actual added point in each sampled interval that contains any.
+    for (let start = 1; start < s.length - 1; start += stride) {
+      const end = Math.min(start + stride, s.length - 1)
+      let i = start
+      while (i < end && !s[i].added) i++
+      points.push(s[i === end ? end - 1 : i])
+    }
+    points.push(s[s.length - 1])
+    return points
+  })
 }

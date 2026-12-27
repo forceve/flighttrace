@@ -47,8 +47,8 @@ const demo = ref(true),
   flash = ref('')
 const files = shallowRef<File[]>([]),
   active = ref(0),
-  name = ref('PVG-HND'),
-  names = ref(['上海浦东', '东京羽田'])
+  name = ref(''),
+  names = ref<string[]>([])
 const result = shallowRef<Result>(),
   rows = shallowRef<ReturnType<typeof readings>>([]),
   cursor = ref(0)
@@ -163,8 +163,8 @@ function load(index: number) {
   active.value = index
   const file = files.value[index] || null
   demo.value = !file
-  names.value = demo.value ? ['上海浦东', '东京羽田'] : ['起点', '终点']
-  name.value = file ? file.name.replace(/\.(kml|kmz)$/i, '') : 'PVG-HND'
+  names.value = ['起点', '终点']
+  name.value = file ? file.name.replace(/\.(kml|kmz)$/i, '') : 'SQ833-PVG-SIN'
   send({ type: 'load', seq: ++seq, file, options: { ...toRaw(options.value) } })
 }
 function choose(list: FileList | null) {
@@ -364,6 +364,9 @@ onBeforeUnmount(() => {
           :key="key"
           :original="result.original"
           :output="result.output"
+          :original-count="result.base.count"
+          :added-count="result.stats.added"
+          :even="options.mode === 'even'"
           :cursor="rows[cursor]"
           :demo="demo"
           :dark="dark"
@@ -570,7 +573,11 @@ onBeforeUnmount(() => {
               <b>{{ fmt(result.stats.count) }}</b>
               点
             </span>
-            <span>{{ result.output.length }} 段 · {{ fmt(result.stats.added) }} 个估算点</span>
+            <span>
+              {{ result.output.length }} 段 · {{ fmt(result.stats.added) }} 个{{
+                options.mode === 'even' ? '插值点' : '补点'
+              }}
+            </span>
           </div>
           <button class="primary" :disabled="!result || busy || invalid || !!error" @click="download()">
             <Download />
@@ -636,11 +643,15 @@ onBeforeUnmount(() => {
       </p>
       <h3>查看航线</h3>
       <p>
-        拖动或缩放地图，点击航线定位原始记录。滑过下方曲线查看原始时间、高度及按相邻记录推算的地速。图层按钮可对照原始点和估算点。大文件的预览会抽样，导出不受影响。
+        圆点表示原始记录，红色菱形表示计算出的补点。点击图例可分别显示或隐藏，点选标记可查看时间和高度。标记密集时会抽样显示，放大可看更多点。图例统计全程点数，开关不影响导出。
+      </p>
+      <p>
+        点击原始点或滑过下方曲线，查看对应时刻的高度和估算地速。全程等距模式下，原始点仅供对照，导出以采样结果为准。
       </p>
       <h3>数据与隐私</h3>
       <p>
-        示例航线为模拟数据。机场名称按起降点附近的机场推测。补点只能估算路径，无法恢复未记录的转弯。请在导出前检查异常航段。
+        示例航线来自
+        SQ833（上海浦东至新加坡樟宜）的飞行记录。机场名称按起降点附近的机场推测。补点只能估算路径，无法恢复未记录的转弯。请在导出前检查异常航段。
       </p>
       <p>
         文件在本机处理。浏览器仅缓存页面、Natural Earth 底图和偏好设置。{{

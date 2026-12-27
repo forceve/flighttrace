@@ -11,6 +11,7 @@ import {
   iso,
   localDate,
   parseTime,
+  preview,
   US,
   type Point,
   type Options,
@@ -18,6 +19,8 @@ import {
 import { sample } from '../src/sample'
 import { clean } from '../src/prefs'
 import { readings } from '../src/display'
+import { markers } from '../src/markers'
+import { xy, yAt } from '../src/atlas'
 const start = parseTime('2025-01-10T08:00:00+08:00')
 function p(lon: number, t: number, lat = 0, ele: number | null = 0): Point {
   return { lon, lat, us: start + US * t, ele }
@@ -161,10 +164,46 @@ test('missing altitude stays missing and timestamp without zone warns', () => {
 test('preset storage never carries over a departure date', () => {
   assert.equal(clean({ ...initial, date: '2025-01-01' }).date, '')
 })
-test('demo can export and chart values are finite', () => {
+test('SQ833 demo preserves the source observations and computes added points on demand', () => {
   const s = sample()
-  assert.equal(analyze(s.track).speeds, 0)
+  const source = analyze(s.track)
+  assert.equal(source.count, 844)
+  assert.equal(source.added, 0)
+  assert.equal(source.speeds, 2)
+  assert.equal(iso(s.track[0][0].us), '2026-12-25T08:48:37Z')
+  assert.equal(iso(s.track[0].at(-1)!.us), '2026-12-25T14:29:02Z')
   const out = convert(s.track, initial)
+  assert.equal(analyze(out).added, 3739)
+  assert.deepEqual(
+    out[0].filter((p) => !p.added),
+    s.track[0],
+  )
+  assert.equal(analyze(convert(s.track, { ...initial, mode: 'raw' })).added, 0)
   assert.ok(analyze(out).maxD <= 1000.01)
   assert.ok(readings(s.track).every((r) => Number.isFinite(r.speed)))
+})
+test('SQ833 map shows both types at real locations on phone and desktop', () => {
+  const original = sample().track
+  const output = convert(original, initial)
+  for (const w of [320, 1024]) {
+    const view = { x: 113, y: yAt(16), w, h: w === 320 ? 330 : 630, s: w === 320 ? 6 : 15 }
+    const shown = markers(original, output, view)
+    assert.ok(shown.some((m) => m.p.added))
+    assert.ok(shown.some((m) => !m.p.added))
+    for (const m of shown) {
+      const source = m.p.added ? output : original
+      assert.equal(m.p, source[m.segment][m.index])
+      assert.deepEqual([m.x, m.y], xy(m.p, view))
+    }
+    assert.ok(markers(original, [], view).every((m) => !m.p.added))
+    assert.ok(markers([], output, view).every((m) => m.p.added))
+  }
+})
+test('large previews keep interpolated points even if a fixed stride would miss them', () => {
+  const group = Array.from({ length: 11 }, (_, i) => ({ ...p(i, i), added: i % 2 === 1 }))
+  const [sampled] = preview([group], 6)
+  assert.equal(sampled[0], group[0])
+  assert.equal(sampled.at(-1), group.at(-1))
+  assert.ok(sampled.some((p) => p.added))
+  assert.ok(sampled.every((p, i) => !i || sampled[i - 1].us < p.us))
 })

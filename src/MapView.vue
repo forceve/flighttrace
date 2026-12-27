@@ -1,12 +1,16 @@
 <script setup lang="ts">
 import { computed, onMounted, onBeforeUnmount, ref, watch, shallowRef } from 'vue'
-import { Plus, Minus, Scan, Layers2 } from 'lucide-vue-next'
+import { Plus, Minus, Scan, ScanSearch } from 'lucide-vue-next'
 import { airport, basemap, getAtlas, latAt, wrap, yAt, xy, type Atlas, type View } from './atlas'
-import { RAD, type Point, type Track } from './track'
-import { context, endpoints, type Reading } from './display'
+import { RAD, clock, type Point, type Track } from './track'
+import { context, endpoints, fmt, type Reading } from './display'
+import { markers, type Marker } from './markers'
 const props = defineProps<{
   original: Track
   output: Track
+  originalCount: number
+  addedCount: number
+  even: boolean
   cursor: Reading
   dark: boolean
   demo: boolean
@@ -20,7 +24,19 @@ const host = ref<HTMLElement>(),
   line = ref<HTMLCanvasElement>()
 const world = shallowRef<Atlas>(),
   failed = ref(false),
-  compare = ref(false)
+  showOriginal = ref(true),
+  showAdded = ref(true)
+const addedLabel = computed(() => (props.even ? '插值点' : '补点'))
+const addedColor = computed(() => (props.dark ? '#ff6866' : '#df262d'))
+const detail = shallowRef<Marker>()
+watch(
+  () => props.cursor,
+  (r) => {
+    const m = detail.value
+    if (m && (m.p.added || m.segment !== r.segment || m.index !== r.idx)) detail.value = undefined
+  },
+)
+let visible: Marker[] = []
 const view = ref<View>({ x: 0, y: 0, s: 10, w: 1, h: 1 })
 const ports = computed(() => endpoints(props.original).map((p) => airport(p, world.value)))
 const startEnd = computed(() => endpoints(props.original))
@@ -51,10 +67,11 @@ function fit(points?: Point[]) {
   const pad = w < 520 ? 60 : Math.min(128, w * 0.14)
   const s = Math.min(
     (w - pad * 2) / Math.max(0.01, right - left),
-    Math.max(50, h - (w < 520 ? 144 : 175)) / Math.max(0.01, bottom - top),
+    Math.max(50, h - (w < 520 ? 132 : 148)) / Math.max(0.01, bottom - top),
     points ? 5000 : 1100,
   )
-  view.value = { w, h, x: (left + right) / 2, y: (top + bottom) / 2, s: Math.max(s, w / 415) }
+  const scale = Math.max(s, w / 415)
+  view.value = { w, h, x: (left + right) / 2, y: (top + bottom) / 2 - 19 / scale, s: scale }
 }
 defineExpose({ fit })
 const ruler = computed(() => {
@@ -103,7 +120,7 @@ function paint(background: boolean) {
       y + 47,
     ])
     blocked.push([w - 65, h - 203, w, h], [0, h - 50, 110, h], [w - 120, h - 36, w, h])
-    if (props.demo) blocked.push([0, 0, 110, 58])
+    blocked.push([0, 0, props.demo ? 370 : 260, 64])
     for (const group of props.original) {
       let last: number[] | undefined
       for (const p of group) {
@@ -143,33 +160,29 @@ function paint(background: boolean) {
     ctx.stroke()
     ctx.setLineDash([])
   }
-  if (compare.value) draw(props.original, props.dark ? '#b1bac1' : '#737e88', 2.4, true)
-  draw(props.output, paper, 5)
-  draw(props.output, ink, 2.55)
-  if (compare.value) {
-    function dots(track: Track, added: boolean) {
-      for (const group of track) {
-        let lx = -100,
-          ly = -100
-        for (const p of group) {
-          if (Boolean(p.added) !== added) continue
-          const [x, y] = xy(p, v)
-          if (x < 0 || x > w || y < 0 || y > h || Math.hypot(lx - x, ly - y) < (added ? 9 : 12)) continue
-          lx = x
-          ly = y
-          ctx.beginPath()
-          if (added) ctx.rect(x - 2.1, y - 2.1, 4.2, 4.2)
-          else ctx.arc(x, y, 3.4, 0, Math.PI * 2)
-          ctx.fillStyle = added ? ink : paper
-          ctx.fill()
-          ctx.strokeStyle = added ? paper : ink
-          ctx.lineWidth = 1.35
-          ctx.stroke()
-        }
-      }
-    }
-    dots(props.output, true)
-    dots(props.original, false)
+  if (props.even && showOriginal.value)
+    draw(props.original, props.dark ? '#b1bac1' : '#737e88', 1.5, true)
+  draw(props.output, paper, 4.5)
+  draw(props.output, ink, 2)
+  visible = markers(
+    showOriginal.value ? props.original : [],
+    showAdded.value && props.addedCount ? props.output : [],
+    v,
+  )
+  for (const { p, x, y } of visible) {
+    ctx.beginPath()
+    if (p.added) {
+      ctx.moveTo(x, y - 4.7)
+      ctx.lineTo(x + 4.7, y)
+      ctx.lineTo(x, y + 4.7)
+      ctx.lineTo(x - 4.7, y)
+      ctx.closePath()
+    } else ctx.arc(x, y, 3.6, 0, Math.PI * 2)
+    ctx.fillStyle = p.added ? addedColor.value : ink
+    ctx.fill()
+    ctx.strokeStyle = paper
+    ctx.lineWidth = 1.3
+    ctx.stroke()
   }
   ends.forEach(([x, y], i) => {
     if (x < 0 || x > w || y < 0 || y > h || (close && i === 1)) return
@@ -196,6 +209,34 @@ function paint(background: boolean) {
     ctx.fillText(text, x, ty)
   })
 }
+// Place the closest interpolated point to the chart cursor in context.
+function inspectAdded() {
+  let best = Infinity,
+    target: Point | undefined,
+    spacing = 0
+  const [cx, cy] = xy(props.cursor.p, view.value)
+  for (const group of props.output) {
+    for (let i = 1; i < group.length; i++) {
+      const p = group[i]
+      if (!p.added) continue
+      const [x, y] = xy(p, view.value)
+      const d = (cx - x) ** 2 + (cy - y) ** 2
+      if (d >= best) continue
+      const [a, b] = xy(group[i - 1], view.value)
+      best = d
+      target = p
+      spacing = Math.hypot(x - a, y - b) / view.value.s
+    }
+  }
+  if (!target) return
+  showOriginal.value = showAdded.value = true
+  view.value = {
+    ...view.value,
+    x: target.lon,
+    y: yAt(target.lat),
+    s: Math.min(18000, Math.max(view.value.s, 24 / spacing)),
+  }
+}
 function zoom(ratio: number, px = view.value.w / 2, py = view.value.h / 2) {
   const v = view.value,
     scale = Math.min(18000, Math.max(v.w / 415, v.s * ratio))
@@ -211,6 +252,28 @@ function wheel(e: WheelEvent) {
 }
 const active = new Map<number, number[]>()
 let moved = false
+function hit(e: PointerEvent) {
+  let nearest: Marker | undefined
+  let radius = e.pointerType === 'touch' ? 16 : 8
+  for (const marker of visible) {
+    const d = Math.hypot(marker.x - e.offsetX, marker.y - e.offsetY)
+    if (d < radius) {
+      radius = d
+      nearest = marker
+    }
+  }
+  return nearest
+}
+const detailTime = computed(() => {
+  const p = detail.value?.p
+  if (!p) return ''
+  // Use the same source clock as the profile even after changing the export date.
+  const shift = p.added ? props.output[0][0].us - props.original[0][0].us : 0
+  return clock(p.us - shift)
+})
+function leave(e: PointerEvent) {
+  if (e.pointerType === 'mouse') detail.value = undefined
+}
 function down(e: PointerEvent) {
   if (e.button !== 0) return
   ;(e.target as Element).setPointerCapture(e.pointerId)
@@ -219,7 +282,10 @@ function down(e: PointerEvent) {
 }
 function move(e: PointerEvent) {
   const prev = active.get(e.pointerId)
-  if (!prev) return
+  if (!prev) {
+    if (e.pointerType === 'mouse') detail.value = hit(e)
+    return
+  }
   const [x, y] = prev,
     dx = e.clientX - x,
     dy = e.clientY - y
@@ -242,6 +308,12 @@ function move(e: PointerEvent) {
 }
 function up(e: PointerEvent) {
   if (!active.delete(e.pointerId) || moved || e.type === 'pointercancel') return
+  const marker = hit(e)
+  detail.value = marker
+  if (marker) {
+    if (!marker.p.added) emit('locate', marker.segment, marker.index)
+    return
+  }
   let best = Infinity,
     seg = 0,
     idx = 0
@@ -274,28 +346,32 @@ onBeforeUnmount(() => {
   observer.disconnect()
   cancelAnimationFrame(frame)
 })
-watch([view, () => props.dark, world], () => queue())
-watch(
-  () => props.output,
-  () => queue(false),
-)
-watch(compare, () => queue(false))
+watch([view, () => props.dark, world], () => {
+  detail.value = undefined
+  queue()
+})
+watch([() => props.output, showOriginal, showAdded], () => {
+  detail.value = undefined
+  queue(false)
+})
 </script>
 <template>
-  <section class="map" ref="host" aria-label="航线地图">
+  <section class="map" ref="host" aria-label="航线地图" :style="{ '--added': addedColor }">
     <canvas ref="base"></canvas>
     <canvas
       ref="line"
       class="draw"
+      :class="{ inspecting: detail }"
       @pointerdown="down"
       @pointermove="move"
       @pointerup="up"
       @pointercancel="up"
+      @pointerleave="leave"
       @dblclick="zoom(1.7, $event.offsetX, $event.offsetY)"
       @wheel.prevent="wheel"
     ></canvas>
     <svg
-      v-if="plane.show"
+      v-if="plane.show && (!detail || Math.hypot(plane.x - detail.x, plane.y - detail.y) > 25)"
       class="aircraft"
       :style="{
         left: plane.x + 'px',
@@ -309,22 +385,69 @@ watch(compare, () => queue(false))
         d="M0-18 Q2.3-18 2.4-11 L2.5-5 L16 4 V7 L2.3 3 L1.7 12 L6 15.6 V17.7 L0 16.4 L-6 17.7 V15.6 L-1.7 12 L-2.3 3 L-16 7 V4 L-2.5-5 L-2.4-11 Q-2.3-18 0-18Z"
       />
     </svg>
-    <div class="map-tag" v-if="demo">示例航线</div>
+    <div class="legend" role="group" aria-label="航点图层">
+      <span v-if="demo" class="map-tag">
+        <b>SQ833</b>
+        示例
+      </span>
+      <button
+        :aria-pressed="showOriginal"
+        title="显示或隐藏原始点"
+        @click="showOriginal = !showOriginal"
+      >
+        <i class="dot"></i>
+        原始点
+        <b>{{ fmt(originalCount) }}</b>
+      </button>
+      <button
+        :aria-pressed="showAdded && !!addedCount"
+        :disabled="!addedCount"
+        :title="'显示或隐藏' + addedLabel"
+        @click="showAdded = !showAdded"
+      >
+        <i class="diamond"></i>
+        {{ addedLabel }}
+        <b>{{ fmt(addedCount) }}</b>
+      </button>
+    </div>
+    <span
+      v-if="detail"
+      class="point-ring"
+      :style="{
+        left: detail.x + 'px',
+        top: detail.y + 'px',
+        borderColor: detail.p.added ? addedColor : undefined,
+      }"
+    ></span>
+    <div
+      v-if="detail"
+      class="point-info"
+      :class="{ below: detail.y < 135 }"
+      :style="{ left: Math.max(78, Math.min(detail.x, view.w - 78)) + 'px', top: detail.y + 'px' }"
+    >
+      <strong>
+        <i :class="detail.p.added ? 'diamond' : 'dot'"></i>
+        {{ detail.p.added ? addedLabel + ' · 估算' : '原始点' }}
+      </strong>
+      <span>
+        {{ detailTime }}
+        <template v-if="detail.p.ele !== null">· {{ fmt(detail.p.ele) }} m</template>
+      </span>
+    </div>
     <div v-if="failed" class="map-warning">离线底图未加载，仍可转换</div>
     <div class="map-controls">
       <button aria-label="放大地图" title="放大" @click="zoom(1.6)"><Plus /></button>
       <button aria-label="缩小地图" title="缩小" @click="zoom(1 / 1.6)"><Minus /></button>
       <button aria-label="适配航线" title="适配航线" @click="fit()"><Scan /></button>
       <button
-        aria-label="对照原始航点"
-        title="对照原始航点"
-        :aria-pressed="compare"
-        @click="compare = !compare"
+        v-if="addedCount"
+        :aria-label="'放大查看' + addedLabel"
+        :title="'放大查看飞机附近的' + addedLabel"
+        @click="inspectAdded"
       >
-        <Layers2 />
+        <ScanSearch />
       </button>
     </div>
-    <div v-if="compare" class="legend">○ 原始点　▪ 估算点</div>
     <div class="ruler" :style="{ width: ruler.w + 'px' }">{{ ruler.text }}</div>
     <span class="attribution">Natural Earth</span>
   </section>

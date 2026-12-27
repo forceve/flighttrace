@@ -222,6 +222,9 @@ canvas {
 .map .draw:active {
   cursor: grabbing;
 }
+.map .draw.inspecting {
+  cursor: pointer;
+}
 .aircraft {
   position: absolute;
   width: 38px;
@@ -234,7 +237,7 @@ canvas {
   pointer-events: none;
 }
 .map-controls,
-.map-tag,
+.point-info,
 .legend,
 .ruler,
 .attribution,
@@ -243,7 +246,7 @@ canvas {
   pointer-events: none;
 }
 .map-controls,
-.map-tag,
+.point-info,
 .legend,
 .map-warning {
   background: var(--bg);
@@ -267,28 +270,93 @@ canvas {
 .map-controls button + button {
   border-top: 1px solid var(--border);
 }
-.map-controls button[aria-pressed='true'] {
-  color: var(--bg);
-  background: var(--fg);
-}
-.map-tag,
 .legend,
 .map-warning {
   font-size: 12px;
-  padding: 6px 10px;
   top: 20px;
   left: 22px;
-  letter-spacing: 0.04em;
 }
 .map-warning {
-  top: 60px;
+  top: 66px;
+  padding: 6px 10px;
 }
 .legend {
-  top: auto;
-  bottom: 18px;
-  left: 50%;
-  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  pointer-events: auto;
   white-space: nowrap;
+}
+.legend button,
+.map-tag,
+.point-info strong {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.legend button,
+.map-tag {
+  padding: 0 13px;
+  min-height: 36px;
+  border-radius: 0;
+}
+.legend > * + * {
+  border-left: 1px solid var(--border);
+}
+.map-tag {
+  color: var(--muted);
+}
+.map-tag b {
+  color: var(--fg);
+  font-size: 13px;
+  letter-spacing: 0.02em;
+}
+.legend button:hover:enabled {
+  background: var(--soft);
+}
+.legend button[aria-pressed='false'] {
+  color: var(--muted);
+}
+.legend button[aria-pressed='false'] i {
+  background: transparent;
+  border: 1px solid;
+}
+.dot,
+.diamond {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--fg);
+  flex: none;
+}
+.diamond {
+  background: var(--added);
+  border-radius: 0;
+  transform: rotate(45deg) scale(0.9);
+}
+.point-info {
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+  padding: 8px 10px;
+  transform: translate(-50%, calc(-100% - 14px));
+  white-space: nowrap;
+}
+.point-info.below {
+  transform: translate(-50%, 14px);
+}
+.point-ring {
+  position: absolute;
+  pointer-events: none;
+  width: 16px;
+  height: 16px;
+  transform: translate(-50%, -50%);
+  border: 1.5px solid;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px var(--bg);
+}
+.point-info span {
+  color: var(--muted);
 }
 .attribution,
 .ruler {
@@ -861,7 +929,7 @@ dialog label {
     display: block;
   }
   .workspace {
-    grid-template-rows: clamp(275px, 48vw, 405px) 154px;
+    grid-template-rows: clamp(330px, 43svh, 420px) 154px;
   }
   .side {
     border: 0;
@@ -895,11 +963,15 @@ dialog label {
   .reading b {
     min-width: 60px;
   }
-  .map-tag {
+  .legend {
     top: 12px;
     left: 13px;
-    padding: 5px 8px;
     font-size: 11px;
+  }
+  .legend button,
+  .map-tag {
+    padding: 0 9px;
+    gap: 5px;
   }
   .map-controls {
     right: 10px;
@@ -924,14 +996,6 @@ dialog label {
   .export {
     padding: 14px 20px max(18px, env(safe-area-inset-bottom));
     background: var(--bg);
-  }
-  .legend {
-    top: 12px;
-    right: 12px;
-    left: auto;
-    bottom: auto;
-    transform: none;
-    font-size: 11px;
   }
   .modes button {
     height: 42px;
@@ -962,6 +1026,11 @@ dialog label {
   }
 }
 @media (max-width: 370px) {
+  .legend button,
+  .map-tag {
+    padding: 0 6px;
+    gap: 4px;
+  }
   .topbar {
     padding: 0 10px;
   }
