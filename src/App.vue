@@ -133,12 +133,13 @@ function initWorker() {
       toast('已生成 ' + r.name)
       return
     }
+    const original = r.result.original ?? result.value!.original
     if (first || !result.value) {
-      rows.value = readings(r.result.original)
+      rows.value = readings(original)
       cursor.value = Math.floor((rows.value.length - 1) * (demo.value ? 0.31 : 0.5))
     }
     if (!first) store('options', clean(options.value))
-    result.value = r.result
+    result.value = { ...r.result, original }
   }
   worker.onerror = () => {
     resetJob()
@@ -201,7 +202,10 @@ watch(
       return
     }
     busy.value = true
-    timer = window.setTimeout(() => send({ type: 'update', seq, options: { ...options.value } }), 90)
+    timer = window.setTimeout(
+      () => send({ type: 'update', seq, includeSource: !result.value, options: { ...options.value } }),
+      90,
+    )
   },
   { deep: true, flush: 'post' },
 )
@@ -211,10 +215,6 @@ function download(batch = false) {
   const o = { ...options.value }
   if (batch) send({ seq: ++seq, type: 'batch', files: files.value, options: o })
   else send({ seq: ++seq, type: 'export', title: title.value, options: o })
-}
-function locate(seg: number, index: number) {
-  const i = rows.value.findIndex((x) => x.segment === seg && x.idx === index)
-  if (i >= 0) cursor.value = i
 }
 function focus(n: Notice) {
   map.value?.fit([n.from, n.to])
@@ -370,7 +370,7 @@ onBeforeUnmount(() => {
           :cursor="rows[cursor]"
           :demo="demo"
           :dark="dark"
-          @locate="locate"
+          @locate="cursor = $event"
           @names="(s, e) => (names = [s, e])"
         />
         <Profile
@@ -574,7 +574,7 @@ onBeforeUnmount(() => {
               点
             </span>
             <span>
-              {{ result.output.length }} 段 · {{ fmt(result.stats.added) }} 个{{
+              {{ result.output.starts.length - 1 }} 段 · {{ fmt(result.stats.added) }} 个{{
                 options.mode === 'even' ? '插值点' : '补点'
               }}
             </span>
@@ -643,7 +643,7 @@ onBeforeUnmount(() => {
       </p>
       <h3>查看航线</h3>
       <p>
-        圆点表示原始记录，红色菱形表示计算出的补点。点击图例可分别显示或隐藏，点选标记可查看时间和高度。标记密集时会抽样显示，放大可看更多点。图例统计全程点数，开关不影响导出。
+        圆点表示原始记录，红色菱形表示计算出的补点。地图绘制全部航点，密集的标记会自然重叠。点击图例可分别开关两层，放大后点选标记可查看时间和高度。图层开关不影响导出。
       </p>
       <p>
         点击原始点或滑过下方曲线，查看对应时刻的高度和估算地速。全程等距模式下，原始点仅供对照，导出以采样结果为准。

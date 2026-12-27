@@ -120,18 +120,26 @@ function render() {
   }
   end()
 }
+// Timestamps are ordered within each segment. Multiple folders can overlap.
+const byTime = computed(() => {
+  if (props.original.length === 1) return
+  const indices = Uint32Array.from(props.rows, (_, i) => i)
+  indices.sort((a, b) => props.rows[a].p.us - props.rows[b].p.us)
+  return indices
+})
 function inspect(e: PointerEvent) {
   const at = e.clientX - stage.value!.getBoundingClientRect().left
-  let best = Infinity,
-    id = 0
-  props.rows.forEach((r, i) => {
-    const d = Math.abs(at - x(r.p.us))
-    if (d < best) {
-      best = d
-      id = i
-    }
-  })
-  emit('scrub', id)
+  const ids = byTime.value
+  const position = (n: number) => x(props.rows[ids?.[n] ?? n].p.us)
+  let lo = 0,
+    hi = props.rows.length - 1
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (position(mid) < at) lo = mid + 1
+    else hi = mid
+  }
+  if (lo > 0 && at - position(lo - 1) <= position(lo) - at) lo--
+  emit('scrub', ids?.[lo] ?? lo)
 }
 function key(e: KeyboardEvent) {
   if (['ArrowRight', 'ArrowLeft', 'Home', 'End'].includes(e.key)) {

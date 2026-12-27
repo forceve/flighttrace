@@ -1,11 +1,12 @@
 import { zipSync, strToU8 } from 'fflate'
-import { analyze, convert, preview, type Source } from './track'
+import { analyze, convert, type Source } from './track'
+import { project } from './markers'
 import { readFile, writeGpx } from './formats'
 import { sample } from './sample'
 import type { Request, Reply } from './protocol'
 
 let source: Source | undefined
-const send = (r: Reply) => self.postMessage(r)
+const send = (r: Reply, transfer: Transferable[] = []) => self.postMessage(r, { transfer })
 async function process(r: Request) {
   const { seq, options: o } = r
   if (r.type === 'batch') {
@@ -47,18 +48,24 @@ async function process(r: Request) {
     })
     return
   }
-  send({
-    seq,
-    type: 'result',
-    result: {
-      base: analyze(track),
-      stats: analyze(out),
-      original: preview(track),
-      output: preview(out),
-      skipped,
-      assumedUTC,
+  const output = project(out, true)
+  send(
+    {
+      seq,
+      type: 'result',
+      result: {
+        base: analyze(track),
+        stats: analyze(out),
+        original: r.type === 'load' || r.includeSource ? track : undefined,
+        output,
+        skipped,
+        assumedUTC,
+      },
     },
-  })
+    Object.values(output)
+      .filter((a) => typeof a !== 'boolean')
+      .map((a) => a.buffer),
+  )
 }
 // Serialize reads and recalculations so a file is never mixed with the previous one.
 let pending = Promise.resolve()

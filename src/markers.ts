@@ -1,49 +1,104 @@
-import { xy, type View } from './atlas'
-import type { Point, Track } from './track'
+import { wrap, yAt, type View } from './atlas'
+import type { Track } from './track'
 
-export type Marker = { p: Point; x: number; y: number; segment: number; index: number }
+// Coordinates stay in double precision for picking, including at metre-level zoom.
+// A layer holds the complete path. Its index lists exactly the symbols to draw:
+// all original observations, or only the new points in the converted track.
+export type Layer = ReturnType<typeof project>
+export type Marker = {
+  x: number
+  y: number
+  index: number
+  added: boolean
+  us: number
+  ele: number | null
+}
+const blockSize = 128
+export function project(track: Track, added: boolean) {
+  const count = track.reduce((n, g) => n + g.length, 0)
+  const x = new Float64Array(count),
+    y = new Float64Array(count)
+  const time = new Float64Array(count),
+    height = new Float64Array(count)
+  const gap = new Float32Array(count)
+  const starts = new Uint32Array(track.length + 1)
+  const indices = new Uint32Array(count)
+  let i = 0,
+    n = 0
+  track.forEach((group, segment) => {
+    starts[segment] = i
+    for (const p of group) {
+      x[i] = p.lon
+      y[i] = yAt(p.lat)
+      time[i] = p.us
+      height[i] = p.ele ?? NaN
+      if (Boolean(p.added) === added) indices[n++] = i
+      if (i > starts[segment]) {
+        const d = Math.hypot(wrap(x[i], x[i - 1]) - x[i - 1], y[i] - y[i - 1])
+        gap[i] = d
+        gap[i - 1] = Math.min(gap[i - 1], d)
+      } else gap[i] = Infinity
+      i++
+    }
+  })
+  starts[track.length] = count
+  // Flight points tend to be close in recording order. Bounds let pointer events
+  // reject whole runs without constructing per-frame objects or dropping any points.
+  const bounds = new Float64Array(Math.ceil(n / blockSize) * 4)
+  for (let k = 0; k < n; k++) {
+    const j = indices[k],
+      b = Math.floor(k / blockSize) * 4
+    if (k % blockSize === 0) {
+      bounds[b] = bounds[b + 2] = x[j]
+      bounds[b + 1] = bounds[b + 3] = y[j]
+    } else {
+      bounds[b] = Math.min(bounds[b], x[j])
+      bounds[b + 1] = Math.min(bounds[b + 1], y[j])
+      bounds[b + 2] = Math.max(bounds[b + 2], x[j])
+      bounds[b + 3] = Math.max(bounds[b + 3], y[j])
+    }
+  }
+  return { x, y, time, height, gap, starts, indices: indices.subarray(0, n), bounds, added }
+}
 
-// Select real projected points, never shift them to separate overlapping symbols.
-// Leave space between original records for a second pass of interpolation markers.
-export function markers(original: Track, output: Track, v: View) {
-  const visible: Marker[] = []
-  const grid = new Map<number, Marker[]>()
-  const cell = 20,
-    columns = Math.ceil(v.w / cell) + 2
-  const ends = [original[0]?.[0], original.at(-1)?.at(-1)]
-    .filter((p): p is Point => !!p)
-    .map((p) => xy(p, v))
-  function place(m: Marker, separation: number) {
-    const { x, y } = m
-    const key = Math.floor(y / cell) * columns + Math.floor(x / cell)
-    for (let row = -1; row <= 1; row++) {
-      for (let col = -1; col <= 1; col++) {
-        const nearby = grid.get(key + row * columns + col)
-        if (nearby?.some((q) => (x - q.x) ** 2 + (y - q.y) ** 2 < separation ** 2)) return false
+export function nearest(
+  layers: Layer[],
+  v: View,
+  px: number,
+  py: number,
+  radius = Infinity,
+): Marker | undefined {
+  const tx = v.x + (px - v.w / 2) / v.s,
+    ty = v.y + (py - v.h / 2) / v.s
+  let limit = (radius / v.s) ** 2,
+    found: Layer | undefined,
+    index = -1
+  for (const layer of layers) {
+    const { x, y, bounds, indices } = layer
+    for (let b = 0, k = 0; b < bounds.length; b += 4, k += blockSize) {
+      const center = (bounds[b] + bounds[b + 2]) / 2
+      const dx = Math.max(0, Math.abs(wrap(tx, center) - center) - (bounds[b + 2] - bounds[b]) / 2)
+      const dy = Math.max(0, bounds[b + 1] - ty, ty - bounds[b + 3])
+      if (dx * dx + dy * dy > limit) continue
+      const stop = Math.min(indices.length, k + blockSize)
+      for (let j = k; j < stop; j++) {
+        const i = indices[j],
+          d = (wrap(x[i], v.x) - tx) ** 2 + (y[i] - ty) ** 2
+        if (d < limit) {
+          limit = d
+          found = layer
+          index = i
+        }
       }
     }
-    const bucket = grid.get(key)
-    if (bucket) bucket.push(m)
-    else grid.set(key, [m])
-    visible.push(m)
-    return true
   }
-  const remaining: Marker[] = []
-  function collect(track: Track, added: boolean) {
-    track.forEach((group, segment) =>
-      group.forEach((p, index) => {
-        if (!!p.added !== added) return
-        const [x, y] = xy(p, v)
-        if (x < 0 || y < 0 || x > v.w || y > v.h) return
-        if (ends.some(([a, b]) => (a - x) ** 2 + (b - y) ** 2 < 13 ** 2)) return
-        const marker = { p, x, y, segment, index }
-        if (!place(marker, !added && output.length ? cell : 9) && !added && output.length)
-          remaining.push(marker)
-      }),
-    )
+  if (!found) return
+  return {
+    index,
+    added: found.added,
+    us: found.time[index],
+    ele: Number.isNaN(found.height[index]) ? null : found.height[index],
+    x: (wrap(found.x[index], v.x) - v.x) * v.s + v.w / 2,
+    y: (found.y[index] - v.y) * v.s + v.h / 2,
   }
-  collect(original, false)
-  collect(output, true)
-  for (const marker of remaining) place(marker, 9)
-  return visible
 }

@@ -208,6 +208,17 @@ main {
   background: var(--map);
   user-select: none;
 }
+.scene {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  will-change: transform;
+}
+.traces,
+.symbols {
+  position: absolute;
+  inset: 0;
+}
 canvas {
   display: block;
   position: absolute;

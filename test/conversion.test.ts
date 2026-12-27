@@ -11,7 +11,7 @@ import {
   iso,
   localDate,
   parseTime,
-  preview,
+  LIMIT,
   US,
   type Point,
   type Options,
@@ -19,7 +19,7 @@ import {
 import { sample } from '../src/sample'
 import { clean } from '../src/prefs'
 import { readings } from '../src/display'
-import { markers } from '../src/markers'
+import { project, nearest } from '../src/markers'
 import { xy, yAt } from '../src/atlas'
 const start = parseTime('2025-01-10T08:00:00+08:00')
 function p(lon: number, t: number, lat = 0, ele: number | null = 0): Point {
@@ -182,28 +182,41 @@ test('SQ833 demo preserves the source observations and computes added points on 
   assert.ok(analyze(out).maxD <= 1000.01)
   assert.ok(readings(s.track).every((r) => Number.isFinite(r.speed)))
 })
-test('SQ833 map shows both types at real locations on phone and desktop', () => {
-  const original = sample().track
-  const output = convert(original, initial)
-  for (const w of [320, 1024]) {
-    const view = { x: 113, y: yAt(16), w, h: w === 320 ? 330 : 630, s: w === 320 ? 6 : 15 }
-    const shown = markers(original, output, view)
-    assert.ok(shown.some((m) => m.p.added))
-    assert.ok(shown.some((m) => !m.p.added))
-    for (const m of shown) {
-      const source = m.p.added ? output : original
-      assert.equal(m.p, source[m.segment][m.index])
-      assert.deepEqual([m.x, m.y], xy(m.p, view))
+test('all SQ833 symbols are drawn at their recorded or interpolated coordinates', () => {
+  const original = sample().track,
+    output = convert(original, initial)
+  const raw = project(original, false),
+    added = project(output, true)
+  assert.equal(raw.indices.length, 844)
+  assert.equal(added.indices.length, 3739)
+  assert.equal(added.x.length, 4583)
+  for (const layer of [raw, added]) {
+    const source = layer.added ? output[0] : original[0]
+    for (const i of layer.indices) {
+      assert.equal(layer.x[i], source[i].lon)
+      assert.equal(layer.y[i], yAt(source[i].lat))
+      assert.equal(!!source[i].added, layer.added)
     }
-    assert.ok(markers(original, [], view).every((m) => !m.p.added))
-    assert.ok(markers([], output, view).every((m) => m.p.added))
+  }
+  for (const w of [320, 1024]) {
+    const v = { x: 113, y: yAt(16), w, h: w === 320 ? 330 : 630, s: w === 320 ? 6 : 15 }
+    const [x, y] = xy(output[0][added.indices[801]], v)
+    assert.equal(nearest([raw, added], v, x, y, 1)?.index, added.indices[801])
+    assert.equal(nearest([raw], v, x, y, 0.00001), undefined)
   }
 })
-test('large previews keep interpolated points even if a fixed stride would miss them', () => {
-  const group = Array.from({ length: 11 }, (_, i) => ({ ...p(i, i), added: i % 2 === 1 }))
-  const [sampled] = preview([group], 6)
-  assert.equal(sampled[0], group[0])
-  assert.equal(sampled.at(-1), group.at(-1))
-  assert.ok(sampled.some((p) => p.added))
-  assert.ok(sampled.every((p, i) => !i || sampled[i - 1].us < p.us))
+test('a quarter million overlapping points including both ends are retained', () => {
+  const point = p(1, 0)
+  const layer = project([Array(LIMIT).fill(point)], false)
+  assert.equal(layer.indices.length, LIMIT)
+  for (let i = 0; i < LIMIT; i++) assert.equal(layer.indices[i], i)
+})
+test('map picking wraps at the date line and preserves segment boundaries and missing altitude', () => {
+  const layer = project([[p(179, 0)], [{ ...p(-179, 10), ele: null }]], false)
+  assert.deepEqual([...layer.starts], [0, 1, 2])
+  const view = { x: 180, y: 0, s: 20, w: 400, h: 200 }
+  const hit = nearest([layer], view, 220, 100, 1)
+  assert.equal(hit?.index, 1)
+  assert.equal(hit?.ele, null)
+  assert.equal(nearest([layer], view, 200, 100, 5), undefined)
 })

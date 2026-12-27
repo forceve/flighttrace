@@ -4,10 +4,11 @@ import { Plus, Minus, Scan, ScanSearch } from 'lucide-vue-next'
 import { airport, basemap, getAtlas, latAt, wrap, yAt, xy, type Atlas, type View } from './atlas'
 import { RAD, clock, type Point, type Track } from './track'
 import { context, endpoints, fmt, type Reading } from './display'
-import { markers, type Marker } from './markers'
+import { project, nearest, type Layer, type Marker } from './markers'
+import { symbols } from './symbols'
 const props = defineProps<{
   original: Track
-  output: Track
+  output: Layer
   originalCount: number
   addedCount: number
   even: boolean
@@ -16,11 +17,15 @@ const props = defineProps<{
   demo: boolean
 }>()
 const emit = defineEmits<{
-  locate: [segment: number, index: number]
+  locate: [index: number]
   names: [start: string, end: string]
 }>()
 const host = ref<HTMLElement>(),
+  scene = ref<HTMLElement>(),
   base = ref<HTMLCanvasElement>(),
+  traces = ref<HTMLElement>(),
+  pathCanvas = ref<HTMLCanvasElement>(),
+  symbolsHost = ref<HTMLElement>(),
   line = ref<HTMLCanvasElement>()
 const world = shallowRef<Atlas>(),
   failed = ref(false),
@@ -33,10 +38,18 @@ watch(
   () => props.cursor,
   (r) => {
     const m = detail.value
-    if (m && (m.p.added || m.segment !== r.segment || m.index !== r.idx)) detail.value = undefined
+    if (m && (m.added || m.index !== original.value.starts[r.segment] + r.idx)) detail.value = undefined
   },
 )
-let visible: Marker[] = []
+const original = computed(() => project(props.original, false))
+const layers = computed(() => {
+  const visible: Layer[] = []
+  if (showAdded.value && props.addedCount) visible.push(props.output)
+  if (showOriginal.value) visible.push(original.value)
+  return visible
+})
+let points: ReturnType<typeof symbols> | undefined
+const maxScale = 1600000
 const view = ref<View>({ x: 0, y: 0, s: 10, w: 1, h: 1 })
 const ports = computed(() => endpoints(props.original).map((p) => airport(p, world.value)))
 const startEnd = computed(() => endpoints(props.original))
@@ -77,7 +90,10 @@ defineExpose({ fit })
 const ruler = computed(() => {
   const m = (111.195 * Math.cos(latAt(view.value.y) * RAD)) / view.value.s
   const km =
-    [0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000]
+    [
+      0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000,
+      2000, 5000,
+    ]
       .filter((k) => k / m < 82)
       .at(-1) || 0.01
   return { w: Math.max(1, km / m), text: km < 1 ? Math.round(km * 1000) + ' m' : km + ' km' }
@@ -92,98 +108,166 @@ const plane = computed(() => {
   const angle = Math.atan2(yAt(b.lat) - yAt(a.lat), wrap(b.lon, a.lon) - a.lon) / RAD + 90
   return { x, y, angle, show: x >= 0 && x <= v.w && y >= 0 && y <= v.h && seg?.length > 1 }
 })
+// Keep a margin of already drawn map around the viewport. Gestures move all
+// layers together on the compositor. Repaint when leaving the cached area or
+// when zoom settles, so labels and symbols return to their native resolution.
 let frame = 0,
-  needBase = true
-function queue(background = true) {
-  needBase ||= background
+  settle = 0,
+  symbolsDirty = false
+let cached: View | undefined
+let completeTrace: View | undefined
+function queue(refresh = true) {
+  if (refresh) cached = completeTrace = undefined
   if (!frame)
     frame = requestAnimationFrame(() => {
       frame = 0
-      paint(needBase)
-      needBase = false
+      paint()
     })
 }
-function paint(background: boolean) {
-  if (!base.value || !line.value) return
-  const v = view.value,
-    { s, w, h } = v
-  const ink = props.dark ? '#f7f8f9' : '#101315',
-    paper = props.dark ? '#141618' : '#ffffff'
-  const ends = startEnd.value.map((p) => xy(p, v)),
-    close = Math.hypot(ends[1][0] - ends[0][0], ends[1][1] - ends[0][1]) < 56
-  if (background) {
-    const ctx = context(base.value, w, h)
-    const blocked: [number, number, number, number][] = ends.map(([x, y]) => [
-      x - 38,
-      y - 47,
-      x + 38,
-      y + 47,
-    ])
-    blocked.push([w - 65, h - 203, w, h], [0, h - 50, 110, h], [w - 120, h - 36, w, h])
-    blocked.push([0, 0, props.demo ? 370 : 260, 64])
-    for (const group of props.original) {
-      let last: number[] | undefined
-      for (const p of group) {
-        const [x, y] = xy(p, v)
-        if (last && Math.hypot(x - last[0], y - last[1]) < 9) continue
-        if (x >= 0 && x <= w && y >= 0 && y <= h && blocked.length < 600)
-          blocked.push([x - 5, y - 6, x + 5, y + 6])
-        last = [x, y]
-      }
+function paint() {
+  if (!scene.value || !line.value || !traces.value) return
+  const v = view.value
+  const ratio = cached ? v.s / cached.s : 1
+  const dx = cached ? (cached.x - v.x) * v.s : 0
+  const dy = cached ? (cached.y - v.y) * v.s : 0
+  if (
+    !cached ||
+    ratio > 2 ||
+    (dx !== 0 && Math.abs(dx) + v.w / 2 >= 180 * v.s) ||
+    Math.abs(dx) + v.w / 2 > (cached.w * ratio) / 2 ||
+    Math.abs(dy) + v.h / 2 > (cached.h * ratio) / 2
+  ) {
+    const padX = Math.min(300, Math.ceil(v.w * 0.28)),
+      padY = Math.min(215, Math.ceil(v.h * 0.28))
+    // During a zoom-out gesture, fetch a wider area before hitting the next
+    // edge. A short idle pass restores pixel-perfect type and marker sizes.
+    const extra = cached && ratio < 1 && ratio > 0.4 && v.s > v.w / 180 ? 1.35 : 1
+    cached = { ...v, s: v.s / extra, w: v.w + 2 * padX, h: v.h + 2 * padY }
+    Object.assign(scene.value.style, {
+      inset: `-${padY}px -${padX}px`,
+      transform: extra === 1 ? 'none' : `scale(${extra})`,
+    })
+    paintBase(cached, padX, padY)
+    // A complete trace can be moved independently across successive basemaps.
+    // Reproject when the zoom changes or a different world copy can enter view.
+    if (
+      completeTrace &&
+      completeTrace.s === cached.s &&
+      Math.abs(completeTrace.x - cached.x) + completeTrace.w / (2 * cached.s) < 180
+    ) {
+      const tx = (completeTrace.x - cached.x) * cached.s,
+        ty = (completeTrace.y - cached.y) * cached.s
+      traces.value.style.transform = `translate3d(${tx}px,${ty}px,0)`
+    } else {
+      traces.value.style.transform = 'none'
+      completeTrace = paintTrace(cached) ? cached : undefined
+      symbolsDirty = true
     }
-    if (world.value) basemap(ctx, v, world.value, props.dark, blocked)
+  } else {
+    scene.value.style.transform = `translate3d(${dx}px,${dy}px,0) scale(${ratio})`
   }
-  const ctx = context(line.value, w, h)
+  if (symbolsDirty) {
+    points?.paint(layers.value, completeTrace ?? cached, palette.value)
+    symbolsDirty = false
+  }
+  paintEndpoints(v)
+}
+const palette = computed(() => ({
+  ink: props.dark ? '#f7f8f9' : '#101315',
+  paper: props.dark ? '#141618' : '#ffffff',
+  red: addedColor.value,
+}))
+function paintBase(v: View, padX: number, padY: number) {
+  const { s, w, h } = v
+  const ctx = context(base.value!, w, h)
+  const blocked: [number, number, number, number][] = startEnd.value.map((p) => {
+    const [x, y] = xy(p, v)
+    return [x - 38, y - 47, x + 38, y + 47]
+  })
+  blocked.push(
+    [w - padX - 65, h - padY - 203, w - padX, h - padY],
+    [padX, h - padY - 50, padX + 110, h - padY],
+    [w - padX - 120, h - padY - 36, w - padX, h - padY],
+  )
+  blocked.push([padX, padY, padX + (props.demo ? 370 : 260), padY + 64])
+  // Reserve the viewport edges as well as the overscan edges for place names.
+  for (const x of [padX, w - padX]) blocked.push([x - 1, 0, x + 1, h])
+  for (const y of [padY, h - padY]) blocked.push([0, y - 1, w, y + 1])
+  // Only the label exclusion boxes are spaced out. Every track vertex and
+  // marker below uses the full projection buffers.
+  const source = original.value
+  let lx = Infinity,
+    ly = Infinity
+  for (let i = 0; i < source.x.length && blocked.length < 600; i++) {
+    const x = (wrap(source.x[i], v.x) - v.x) * s + w / 2,
+      y = (source.y[i] - v.y) * s + h / 2
+    if (x < 0 || y < 0 || x > w || y > h || (x - lx) ** 2 + (y - ly) ** 2 < 81) continue
+    blocked.push([x - 5, y - 6, x + 5, y + 6])
+    lx = x
+    ly = y
+  }
+  if (world.value) basemap(ctx, v, world.value, props.dark, blocked)
+}
+function paintTrace(v: View) {
+  const { s, w, h } = v
+  const { ink, paper } = palette.value
+  const ctx = context(pathCanvas.value!, w, h)
+  let complete = true
   ctx.lineCap = 'round'
   ctx.lineJoin = 'round'
-  function draw(track: Track, color: string, width: number, dash = false) {
+  function path(layer: Layer) {
     ctx.beginPath()
-    for (const group of track) {
-      let before: number | undefined,
+    for (let seg = 1; seg < layer.starts.length; seg++) {
+      const start = layer.starts[seg - 1],
+        end = layer.starts[seg]
+      let before = 0,
         previousY = 0
-      for (const p of group) {
-        const [x, y] = xy(p, v)
-        if (before === undefined) ctx.moveTo(x, y)
+      for (let i = start; i < end; i++) {
+        const x = (wrap(layer.x[i], v.x) - v.x) * s + w / 2,
+          y = (layer.y[i] - v.y) * s + h / 2
+        if (x < 7 || y < 7 || x > w - 7 || y > h - 7) complete = false
+        if (i === start) ctx.moveTo(x, y)
         else if (Math.abs(x - before) > 180 * s) {
           const shift = x > before ? 360 * s : -360 * s
           ctx.lineTo(x - shift, y)
           ctx.moveTo(before + shift, previousY)
           ctx.lineTo(x, y)
+        } else if (
+          (x < -5 && before < -5) ||
+          (x > w + 5 && before > w + 5) ||
+          (y < -5 && previousY < -5) ||
+          (y > h + 5 && previousY > h + 5)
+        ) {
+          ctx.moveTo(x, y)
         } else ctx.lineTo(x, y)
         before = x
         previousY = y
       }
     }
-    ctx.strokeStyle = color
-    ctx.lineWidth = width
-    ctx.setLineDash(dash ? [5, 5] : [])
+  }
+  if (props.even && showOriginal.value) {
+    path(original.value)
+    ctx.strokeStyle = props.dark ? '#b1bac1' : '#737e88'
+    ctx.lineWidth = 1.5
+    ctx.setLineDash([5, 5])
     ctx.stroke()
     ctx.setLineDash([])
   }
-  if (props.even && showOriginal.value)
-    draw(props.original, props.dark ? '#b1bac1' : '#737e88', 1.5, true)
-  draw(props.output, paper, 4.5)
-  draw(props.output, ink, 2)
-  visible = markers(
-    showOriginal.value ? props.original : [],
-    showAdded.value && props.addedCount ? props.output : [],
-    v,
-  )
-  for (const { p, x, y } of visible) {
-    ctx.beginPath()
-    if (p.added) {
-      ctx.moveTo(x, y - 4.7)
-      ctx.lineTo(x + 4.7, y)
-      ctx.lineTo(x, y + 4.7)
-      ctx.lineTo(x - 4.7, y)
-      ctx.closePath()
-    } else ctx.arc(x, y, 3.6, 0, Math.PI * 2)
-    ctx.fillStyle = p.added ? addedColor.value : ink
-    ctx.fill()
-    ctx.strokeStyle = paper
-    ctx.lineWidth = 1.3
-    ctx.stroke()
-  }
+  path(props.output)
+  ctx.strokeStyle = paper
+  ctx.lineWidth = 6.4
+  ctx.stroke()
+  ctx.strokeStyle = ink
+  ctx.lineWidth = 1.6
+  ctx.stroke()
+  return complete
+}
+function paintEndpoints(v: View) {
+  const { w, h } = v,
+    ctx = context(line.value!, w, h)
+  const { ink, paper } = palette.value
+  const ends = startEnd.value.map((p) => xy(p, v))
+  const close = Math.hypot(ends[1][0] - ends[0][0], ends[1][1] - ends[0][1]) < 56
   ends.forEach(([x, y], i) => {
     if (x < 0 || x > w || y < 0 || y > h || (close && i === 1)) return
     ctx.beginPath()
@@ -211,35 +295,22 @@ function paint(background: boolean) {
 }
 // Place the closest interpolated point to the chart cursor in context.
 function inspectAdded() {
-  let best = Infinity,
-    target: Point | undefined,
-    spacing = 0
-  const [cx, cy] = xy(props.cursor.p, view.value)
-  for (const group of props.output) {
-    for (let i = 1; i < group.length; i++) {
-      const p = group[i]
-      if (!p.added) continue
-      const [x, y] = xy(p, view.value)
-      const d = (cx - x) ** 2 + (cy - y) ** 2
-      if (d >= best) continue
-      const [a, b] = xy(group[i - 1], view.value)
-      best = d
-      target = p
-      spacing = Math.hypot(x - a, y - b) / view.value.s
-    }
-  }
+  const v = view.value
+  const [x, y] = xy(props.cursor.p, v)
+  const target = nearest([props.output], v, x, y)
   if (!target) return
+  const i = target.index
   showOriginal.value = showAdded.value = true
   view.value = {
-    ...view.value,
-    x: target.lon,
-    y: yAt(target.lat),
-    s: Math.min(18000, Math.max(view.value.s, 24 / spacing)),
+    ...v,
+    x: props.output.x[i],
+    y: props.output.y[i],
+    s: Math.min(maxScale, Math.max(v.s, 24 / props.output.gap[i])),
   }
 }
 function zoom(ratio: number, px = view.value.w / 2, py = view.value.h / 2) {
   const v = view.value,
-    scale = Math.min(18000, Math.max(v.w / 415, v.s * ratio))
+    scale = Math.min(maxScale, Math.max(v.w / 415, v.s * ratio))
   view.value = {
     ...v,
     s: scale,
@@ -253,22 +324,13 @@ function wheel(e: WheelEvent) {
 const active = new Map<number, number[]>()
 let moved = false
 function hit(e: PointerEvent) {
-  let nearest: Marker | undefined
-  let radius = e.pointerType === 'touch' ? 16 : 8
-  for (const marker of visible) {
-    const d = Math.hypot(marker.x - e.offsetX, marker.y - e.offsetY)
-    if (d < radius) {
-      radius = d
-      nearest = marker
-    }
-  }
-  return nearest
+  return nearest(layers.value, view.value, e.offsetX, e.offsetY, e.pointerType === 'touch' ? 16 : 8)
 }
 const detailTime = computed(() => {
-  const p = detail.value?.p
+  const p = detail.value
   if (!p) return ''
   // Use the same source clock as the profile even after changing the export date.
-  const shift = p.added ? props.output[0][0].us - props.original[0][0].us : 0
+  const shift = p.added ? props.output.time[0] - props.original[0][0].us : 0
   return clock(p.us - shift)
 })
 function leave(e: PointerEvent) {
@@ -311,28 +373,20 @@ function up(e: PointerEvent) {
   const marker = hit(e)
   detail.value = marker
   if (marker) {
-    if (!marker.p.added) emit('locate', marker.segment, marker.index)
+    if (!marker.added) emit('locate', marker.index)
     return
   }
-  let best = Infinity,
-    seg = 0,
-    idx = 0
-  props.original.forEach((group, i) =>
-    group.forEach((p, j) => {
-      const [x, y] = xy(p, view.value),
-        d = (x - e.offsetX) ** 2 + (y - e.offsetY) ** 2
-      if (d < best) {
-        best = d
-        seg = i
-        idx = j
-      }
-    }),
-  )
-  emit('locate', seg, idx)
+  const closest = nearest([original.value], view.value, e.offsetX, e.offsetY)
+  if (closest) emit('locate', closest.index)
 }
 let observer: ResizeObserver
 onMounted(() => {
-  observer = new ResizeObserver(() => fit())
+  points = symbols(symbolsHost.value!, () => queue())
+  observer = new ResizeObserver(() => {
+    if (host.value?.clientWidth === view.value.w && host.value.clientHeight === view.value.h) return
+    cached = completeTrace = undefined
+    fit()
+  })
   observer.observe(host.value!)
   getAtlas()
     .then((atlas) => {
@@ -344,20 +398,37 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   observer.disconnect()
+  points?.dispose()
+  clearTimeout(settle)
   cancelAnimationFrame(frame)
 })
-watch([view, () => props.dark, world], () => {
+watch(view, () => {
+  detail.value = undefined
+  queue(false)
+  clearTimeout(settle)
+  settle = window.setTimeout(() => {
+    if (cached && cached.s !== view.value.s) queue()
+  }, 110)
+})
+watch([() => props.dark, world, () => props.output], () => {
   detail.value = undefined
   queue()
 })
-watch([() => props.output, showOriginal, showAdded], () => {
+watch([showOriginal, showAdded], ([visible], [previous]) => {
   detail.value = undefined
-  queue(false)
+  symbolsDirty = true
+  queue(props.even && visible !== previous)
 })
 </script>
 <template>
   <section class="map" ref="host" aria-label="航线地图" :style="{ '--added': addedColor }">
-    <canvas ref="base"></canvas>
+    <div class="scene" ref="scene">
+      <canvas ref="base"></canvas>
+      <div class="traces" ref="traces">
+        <canvas ref="pathCanvas"></canvas>
+        <div class="symbols" ref="symbolsHost"></div>
+      </div>
+    </div>
     <canvas
       ref="line"
       class="draw"
@@ -416,7 +487,7 @@ watch([() => props.output, showOriginal, showAdded], () => {
       :style="{
         left: detail.x + 'px',
         top: detail.y + 'px',
-        borderColor: detail.p.added ? addedColor : undefined,
+        borderColor: detail.added ? addedColor : undefined,
       }"
     ></span>
     <div
@@ -426,12 +497,12 @@ watch([() => props.output, showOriginal, showAdded], () => {
       :style="{ left: Math.max(78, Math.min(detail.x, view.w - 78)) + 'px', top: detail.y + 'px' }"
     >
       <strong>
-        <i :class="detail.p.added ? 'diamond' : 'dot'"></i>
-        {{ detail.p.added ? addedLabel + ' · 估算' : '原始点' }}
+        <i :class="detail.added ? 'diamond' : 'dot'"></i>
+        {{ detail.added ? addedLabel + ' · 估算' : '原始点' }}
       </strong>
       <span>
         {{ detailTime }}
-        <template v-if="detail.p.ele !== null">· {{ fmt(detail.p.ele) }} m</template>
+        <template v-if="detail.ele !== null">· {{ fmt(detail.ele) }} m</template>
       </span>
     </div>
     <div v-if="failed" class="map-warning">离线底图未加载，仍可转换</div>
